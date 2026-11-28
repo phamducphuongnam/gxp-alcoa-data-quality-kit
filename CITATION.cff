@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "GxP ALCOA+ 6-Dimension Data Quality Kit for Regulated System Inventories"
+message: "If you use this kit or checklist in your GxP data governance or configuration management workflow, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Pham
+    given-names: Nam
+    orcid: "https://orcid.org/0009-0007-7436-2214"
+    affiliation: "ESTC (ESEC Group)"
+repository-code: "https://github.com/phamducphuongnam/gxp-alcoa-data-quality-kit"
+url: "https://nampham.net"
+license: MIT
+version: "1.0.0"
+date-released: "2026-11-28"
+keywords:
+  - GxP
+  - ALCOA+
+  - Data Integrity
+  - EU GMP Annex 11
+  - GAMP 5
+  - Data Quality
+  - Audit Trail
