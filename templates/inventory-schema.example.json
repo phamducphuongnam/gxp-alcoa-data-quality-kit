@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "site_id": "PLANT-VN-01",
+    "total_systems": 3,
+    "schema_version": 1
+  },
+  "systems": [
+    {
+      "system_id": "EMS-001",
+      "asset_number": 1001,
+      "name": "Cleanroom Environmental Monitoring System",
+      "gxp_impact": "direct",
+      "owner": "QA Validation Lead",
+      "status": "validated",
+      "last_reviewed": "2026-11-15"
+    },
+    {
+      "system_id": "HIST-002",
+      "asset_number": 1002,
+      "name": "Site Operational Data Historian",
+      "gxp_impact": "indirect",
+      "owner": "Automation Engineering Manager",
+      "status": "validated",
+      "last_reviewed": "2026-11-10"
+    },
+    {
+      "system_id": "BMS-003",
+      "asset_number": 1003,
+      "name": "Non-GMP Utility Building Management System",
+      "gxp_impact": "none",
+      "owner": "Facilities Manager",
+      "status": "validated",
+      "last_reviewed": "2026-11-01"
+    }
+  ]
+}
