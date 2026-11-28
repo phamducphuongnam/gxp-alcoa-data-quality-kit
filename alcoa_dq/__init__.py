@@ -1,6 +1,7 @@
-"""GxP ALCOA+ 6-Dimension Data Quality & Immutable Audit Trail Kit."""
+"""GxP ALCOA+ 6-Dimension Data Quality Kit (Reference Implementation)."""
 
 from .engine import (
+    SCORING_DISCLAIMER,
     AuditTrailRecord,
     DataQualityReport,
     atomic_write_json,
@@ -10,6 +11,7 @@ from .engine import (
 )
 
 __all__ = [
+    "SCORING_DISCLAIMER",
     "AuditTrailRecord",
     "DataQualityReport",
     "atomic_write_json",
@@ -17,4 +19,4 @@ __all__ = [
     "clean_inventory",
     "verify_audit_trail",
 ]
-__version__ = "1.0.0"
+__version__ = "1.1.0"
