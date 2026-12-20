@@ -1,0 +1,74 @@
+{
+  "audited_at": "2030-01-01T00:00:00Z",
+  "overall_score": 70.0,
+  "raw_score": 77.7,
+  "hard_cap_applied": true,
+  "status": "warn",
+  "records_total": 3,
+  "dimensions": {
+    "referential_completeness": 81.7,
+    "type_consistency": 81.7,
+    "ownership_parity": 75.0,
+    "uniqueness_ssot": 75.0,
+    "freshness": 75.0
+  },
+  "fails": [
+    "records missing required fields: 1",
+    "asset_number non-int/bool type mismatch: 1",
+    "invalid calendar last_reviewed dates: 1",
+    "Direct GxP systems missing accountable owner: HIST-002 (systems[1])",
+    "duplicate system_id: HIST-002",
+    "records exceeding 90-day periodic review window: 1"
+  ],
+  "scoring_disclaimer": "Reference implementation for operational triage of supplied inventory and recorded changes. Not GxP-validated and not a compliance determination. Does not provide authenticated electronic signatures or WORM storage.",
+  "result_version": "1.2.0",
+  "policy_version": "alcoa-triage-1.2",
+  "as_of": "2030-01-01T00:00:00Z",
+  "evidence_status": "VERIFIED",
+  "remaining_blockers": [
+    "invalid calendar last_reviewed dates: 1",
+    "Direct GxP systems missing accountable owner: HIST-002 (systems[1])",
+    "duplicate system_id: HIST-002"
+  ],
+  "dimension_details": {
+    "referential_completeness": {
+      "weight": 0.2,
+      "score": 81.7,
+      "meta_total_mismatch": false,
+      "missing_required_records": 1,
+      "records_total": 3
+    },
+    "type_consistency": {
+      "weight": 0.2,
+      "score": 81.7,
+      "non_int_asset_number": 1,
+      "invalid_enums": 0,
+      "non_canonical_enums": 0,
+      "invalid_calendar_dates": 1,
+      "records_total": 3
+    },
+    "ownership_parity": {
+      "weight": 0.2,
+      "score": 75.0,
+      "missing_site_id": false,
+      "direct_missing_owner_count": 1,
+      "records_total": 3
+    },
+    "uniqueness_ssot": {
+      "weight": 0.2,
+      "score": 75.0,
+      "duplicate_id_groups": 1,
+      "records_total": 3
+    },
+    "freshness": {
+      "weight": 0.2,
+      "score": 75.0,
+      "stale_days_window": 90,
+      "stale_records": 1,
+      "missing_review_date": 0,
+      "invalid_calendar_dates": 1,
+      "future_dates": 0,
+      "records_total": 3
+    }
+  }
+}

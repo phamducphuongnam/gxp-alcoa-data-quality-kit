@@ -1,69 +1,78 @@
-# GxP ALCOA+ 6-Dimension Data Quality Kit
+# GxP ALCOA+ Data Quality & Local Audit-Trail Kit (`v1.2.0`)
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24615253.svg)](https://doi.org/10.5281/zenodo.24615253)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **Scope & Compliance Boundary:** An open-source **reference implementation** for GxP computerized system inventory data quality assessment, with SHA-256 pre-write backups and write-ahead, hash-chained structured change logging. **Not a validated GxP production system.** See [Technical Limitations](#technical-limitations--compliance-boundary) below.
+> **Scope & Compliance Boundary:** Reference implementation for operational triage of supplied computerized-system inventories and recorded mechanical changes. **Not GxP-validated and not a compliance determination.** Does not provide authenticated electronic signatures or WORM archival storage. See [Technical Limitations](#technical-limitations--compliance-boundary).
 
-## Why This Exists
+## 5-Minute Offline Reproducibility (Zero Dependencies · Python ≥ 3.10)
 
-In regulated pharmaceutical manufacturing (EU GMP Annex 11, FDA 21 CFR Part 11, GAMP 5 2nd Edition), system inventories, interface maps, and configuration baselines silently drift over time: summary counts diverge from actual rows, numeric IDs mix strings and integers, controlled impact classifications drift in casing, and ad-hoc scripts overwrite files without a traceable change log.
+Copy the synthetic dirty fixture to a scratch directory and run the exact 3 CLI commands at a fixed UTC timestamp (`--as-of 2030-01-01T00:00:00Z`):
 
-This kit demonstrates a zero-dependency Python pattern combining **six operational data quality dimensions** with **ALCOA+-inspired engineering safeguards**:
+```bash
+mkdir -p /tmp/alcoa-demo && cp examples/repro-dirty-inventory.json /tmp/alcoa-demo/inventory.json
 
-1. **Referential Completeness** — summary metadata matches actual record counts; required fields are populated.
-2. **Type & Domain Consistency** — uniform numeric identifiers, controlled enums (`direct`, `indirect`, `none`), ISO-8601 dates.
-3. **Ownership & Entity Parity** — every Direct GxP system has an accountable System Owner (internal **hard score cap ≤ 70** if violated, preventing score inflation).
-4. **Uniqueness & Single SSoT** — zero duplicate system identifiers.
-5. **Freshness** — periodic review timestamps exceeding the SOP window are **flagged, never fabricated**.
-6. **Structured Change Traceability (v1.1.0)** — every `apply=True` cleanup acquires an exclusive lock, generates a collision-proof transaction ID (`YYYYMMDD-HHMMSS-<uuid8>`), creates an exclusive pre-write backup + `.sha256`, writes a **Write-Ahead, SHA-256 hash-chained JSONL log** (`tx_begin` + planned mutations, fsynced **before** touching the target file), performs an atomic temp-fsync-`os.replace` write, and appends a `tx_commit` record with `post_sha256`.
+# 1. Audit dirty inventory (expected RC 1: 5 mechanical findings + 3 unfixable GxP blockers, hard-capped <= 70)
+python3 -m alcoa_dq audit /tmp/alcoa-demo/inventory.json --as-of 2030-01-01T00:00:00Z
+
+# 2. Apply deterministic mechanical fixes ONLY (expected RC 1: write_status=committed, 5 changes written, 3 GxP blockers preserved)
+python3 -m alcoa_dq clean /tmp/alcoa-demo/inventory.json --audit-root /tmp/alcoa-demo/trail --as-of 2030-01-01T00:00:00Z --actor demo --apply
+
+# 3. Verify hash-chained WAL + SHA-256 backup + end-to-end tip inventory (expected RC 0: evidence_status=VERIFIED)
+python3 -m alcoa_dq verify /tmp/alcoa-demo/trail --inventory /tmp/alcoa-demo/inventory.json
+```
+
+Or run the self-contained offline verifier (also tests idempotent 2nd apply and live hash-strip tamper detection):
+
+```bash
+python3 examples/repro.py
+python3 -m pytest -v
+```
+
+### CLI Exit Codes
+
+| RC | Meaning |
+|---:|---|
+| `0` | Passed: clean `audit` (0 findings), `clean` resulting in 0 findings, or `verify` returning `evidence_status: "VERIFIED"` (and tip match when `--inventory` is passed). |
+| `1` | Completed normally, but findings / `HOLD` blockers remain, or audit evidence is missing/invalid (`BLOCK`/`HOLD`/`NO_EVIDENCE`/`LEGACY_UNVERIFIED`). Note: `clean --apply` separates `write_status` (`committed`) from `quality_status` (`warn`) in stdout JSON. |
+| `2` | Cannot evaluate: invalid CLI args or `--as-of`, malformed/duplicate-key/non-finite JSON, `not_scorable` inventory (`systems: []`), I/O error, `RECOVERY_REQUIRED` (uncommitted prior WAL), or unsupported platform locking. |
+
+## What This Kit Measures (5 Operational Dimensions + Independent Evidence Status)
+
+In `v1.2.0`, inventory quality is scored across **5 operational dimensions** while **`evidence_status`** is tracked independently (so a clean inventory with no prior `clean` history can score `100.0` while transparently reporting `evidence_status: "NO_CLEAN_HISTORY"`):
+
+1. **Referential Completeness** — `meta.total_systems` (strict integer, rejecting `bool`) matches `len(systems)`; required fields populated.
+2. **Type & Canonical Domain Consistency** — strict integer `asset_number` (rejects `bool` `True`/`False`; preserves leading-zero strings such as `"0012"` as identifiers), canonical lowercase enums (`direct`, `indirect`, `none`; `validated`, `in_qualification`, `retired`, `planned`), real calendar ISO-8601 dates (rejects `2029-02-31`).
+3. **Ownership & Entity Parity** — every Direct GxP system (checked after canonical normalization so `" Direct "` cannot evade the gate) must have an accountable `owner`, and `meta.site_id` must be populated.
+4. **Uniqueness & Single SSoT** — zero duplicate `system_id` values.
+5. **Freshness** — deterministic UTC `as_of` comparison against `stale_days` (`age_days <= stale_days` passes; `age_days > stale_days` is stale); future dates relative to `as_of` trigger a hard blocker; missing dates are **flagged, never fabricated**.
+6. **Independent Evidence Status (`verify_audit_trail`)** — strict SHA-256 hash-chain verification (`strict_chain=True` by default; stripping `entry_hash`/`prev_hash` is rejected as `BLOCK`), contiguous `seq`, strict `tx_begin → mutation* → tx_commit` state machine, two-way backup directory & SHA-256 verification, orphan backup / empty trail detection, `RECOVERY_REQUIRED` guard against piling writes onto an interrupted WAL, and optional `--inventory` tip verification.
 
 ## Technical Limitations & Compliance Boundary
 
-To avoid any overstatement in regulated environments:
-
-1. **Not a validated GxP system:** This kit is a developer/QA reference pattern. Production use in a GMP environment requires formal Computer System Validation (CSV), OS/filesystem access controls, and procedural governance under your Quality Management System (QMS).
-2. **Tamper-evident local log ≠ WORM immutability:** The SHA-256 hash chain and exclusive file creation (`"x"`) make accidental overwrite or casual local edits detectable by `verify_audit_trail()`, and write-ahead ordering exposes interrupted writes (`tx_begin` without `tx_commit`). True immutability requires external WORM storage, write-once object locks, or cryptographic signing outside the host filesystem.
-3. **Caller-supplied `actor` metadata:** The `actor` string recorded in JSONL logs is explicitly tagged `actor_verified: false`. It is **not** an authenticated user identity or electronic signature under 21 CFR Part 11 / EU GMP Annex 11 §14.
-4. **Operational triage heuristic, not a regulatory score:** The `0–100` score, `<= 70` hard-cap, and `>= 85` `"ok"` status are internal engineering triage thresholds defined by this kit — **not** compliance thresholds from FDA, EMA, PIC/S, or ISPE.
-
-## Quick Start
-
-```bash
-python3 -m pytest -q
-```
-
-```python
-from pathlib import Path
-from alcoa_dq import audit_inventory, clean_inventory, verify_audit_trail
-
-inv = Path("templates/inventory-schema.example.json")
-report = audit_inventory(inv)
-print(report.overall_score, report.dimensions, report.fails)
-
-# Preview deterministic mechanical fixes (default apply=False, zero writes)
-preview = clean_inventory(inv, audit_root=Path("./audit-trails"), apply=False)
-
-# Apply mechanical fixes with write-ahead hash-chained JSONL + SHA-256 backup
-result = clean_inventory(inv, audit_root=Path("./audit-trails"), actor="qa-engineer", apply=True)
-print(verify_audit_trail(Path("./audit-trails")))
-```
+1. **Not a validated GxP system:** Reference pattern only. Production use in GMP environments requires formal Computer System Validation (CSV), OS/filesystem access controls, and procedural QMS governance.
+2. **Local tamper-evident log ≠ WORM immutability:** The SHA-256 hash chain and backup digest checks prove internal consistency within the local audit directory only. True immutability requires external WORM storage, object locks, or external cryptographic checkpointing/signing.
+3. **Caller-supplied `actor` metadata:** Recorded as `actor_verified: false`. Not an authenticated identity or electronic signature under 21 CFR Part 11 / EU GMP Annex 11 §14.
+4. **Operational triage heuristic, not a regulatory score:** The `0–100` score, `<= 70` hard-cap, and `>= 85` `"ok"` status (`policy_version: "alcoa-triage-1.2"`) are internal engineering heuristics — **not** criteria from EU GMP Annex 11, FDA 21 CFR Part 11, PIC/S PI 041-1, or ISPE GAMP 5 (2nd Edition).
 
 ## Included Assets
 
-- [`alcoa_dq/engine.py`](alcoa_dq/engine.py) — stdlib-only 6-dimension evaluator, write-ahead hash-chained cleaner, and trail verifier (`v1.1.0`).
-- [`templates/gxp-config-audit-checklist.md`](templates/gxp-config-audit-checklist.md) — periodic review checklist mapped to ALCOA+.
-- [`templates/inventory-schema.example.json`](templates/inventory-schema.example.json) — example GxP system inventory.
-- [`tests/test_engine.py`](tests/test_engine.py) — unit tests covering dry-run safety, write-ahead ordering, simulated mid-write crash detection, hash-chain tamper detection, same-second transaction uniqueness, and hard-cap enforcement.
+- [`alcoa_dq/engine.py`](alcoa_dq/engine.py) — stdlib-only evaluator, crash-safe WAL/hash-chained cleaner, and strict verifier (`v1.2.0`).
+- [`alcoa_dq/cli.py`](alcoa_dq/cli.py) & [`alcoa_dq/__main__.py`](alcoa_dq/__main__.py) — stdlib CLI (`audit`, `clean`, `verify`).
+- [`examples/repro-dirty-inventory.json`](examples/repro-dirty-inventory.json) & [`examples/repro.py`](examples/repro.py) — frozen 5-minute offline reproduction fixture and verifier.
+- [`examples/expected-audit-before.json`](examples/expected-audit-before.json) & [`examples/expected-audit-after.json`](examples/expected-audit-after.json) — deterministic reference reports at `--as-of 2030-01-01T00:00:00Z`.
+- [`templates/gxp-config-audit-checklist.md`](templates/gxp-config-audit-checklist.md) & [`templates/inventory-schema.example.json`](templates/inventory-schema.example.json) — periodic review checklist and clean baseline schema.
+- [`tests/test_engine.py`](tests/test_engine.py) — deterministic, adversarial tamper, crash-recovery, concurrency, and CLI test suite.
 
 ## Changelog
 
-- **`v1.1.0` (2026-11-28 · `DOI: 10.5281/zenodo.24617406`):** Hardened audit logging with Write-Ahead Log ordering (`tx_begin` → atomic write → `tx_commit`), SHA-256 hash chaining, unique UUID `tx_id` + exclusive creation (`"x"`/`exist_ok=False`) + file lock, explicit `actor_verified: false` flag, scoring heuristic disclaimer, and crash/tamper/concurrency tests.
-- **`v1.0.0` (2026-11-28):** Initial public release (`DOI: 10.5281/zenodo.24615254`).
+- **`v1.2.0` (local candidate — pending release approval):** Deterministic UTC `as_of` & real calendar/timezone parsing; strict hash-chain verification (`strict_chain=True` blocks hash-strip bypass); two-way backup SHA-256 & orphan/empty-trail checks; `--inventory` tip verification; `RECOVERY_REQUIRED` guard on uncommitted WALs; dual inventory+audit file locking; strict JSON parser (rejects duplicate keys, `NaN`/`Infinity`, `bool`-as-`int`, symlinks); separated 5-dimension QA score + `evidence_status` + `dimension_details`; stdlib CLI (`python3 -m alcoa_dq`) and 5-minute offline repro pack.
+- **`v1.1.0` (2026-11-28 · `DOI: 10.5281/zenodo.24617406`):** Write-ahead JSONL logging, SHA-256 hash chaining, unique UUID `tx_id`, `actor_verified: false`, heuristic disclaimer.
+- **`v1.0.0` (2026-11-28 · `DOI: 10.5281/zenodo.24615254`):** Initial public release.
 
 ## Author & Related Technical Notes
 
-- **Author:** Nam Pham (Pham Duc Phuong Nam) — GMP Pharmaceutical Automation Engineer · Sales Manager, ESTC (ESEC Group)
+- **Author:** Nam Pham (Pham Duc Phuong Nam) — Industrial Automation & OT Data Integrity Engineer · Sales Manager, ESTC (ESEC Group)
 - **ORCID:** [0009-0007-7436-2214](https://orcid.org/0009-0007-7436-2214)
 - **Related Technical Note (Zenodo Concept DOI):** *System Impact Assessment (SIA) Under GAMP 5 (2nd Edition)* — [doi.org/10.5281/zenodo.24389285](https://doi.org/10.5281/zenodo.24389285)
 - **Technical Portal:** [nampham.net](https://nampham.net)
