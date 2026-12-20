@@ -66,7 +66,7 @@ In `v1.2.0`, inventory quality is scored across **5 operational dimensions** whi
 
 ## Changelog
 
-- **`v1.2.0` (local candidate — pending release approval):** Deterministic UTC `as_of` & real calendar/timezone parsing; strict hash-chain verification (`strict_chain=True` blocks hash-strip bypass); two-way backup SHA-256 & orphan/empty-trail checks; `--inventory` tip verification; `RECOVERY_REQUIRED` guard on uncommitted WALs; dual inventory+audit file locking; strict JSON parser (rejects duplicate keys, `NaN`/`Infinity`, `bool`-as-`int`, symlinks); separated 5-dimension QA score + `evidence_status` + `dimension_details`; stdlib CLI (`python3 -m alcoa_dq`) and 5-minute offline repro pack.
+- **`v1.2.0` (pre-release on `main` · Zenodo archive pending external user verification):** Deterministic UTC `as_of` & real calendar/timezone parsing; strict hash-chain verification (`strict_chain=True` blocks hash-strip bypass); two-way backup SHA-256 & orphan/empty-trail checks; `--inventory` tip verification; `RECOVERY_REQUIRED` guard on uncommitted WALs; dual inventory+audit file locking; strict JSON parser (rejects duplicate keys, `NaN`/`Infinity`, `bool`-as-`int`, symlinks); separated 5-dimension QA score + `evidence_status` + `dimension_details`; stdlib CLI (`python3 -m alcoa_dq`) and 5-minute offline repro pack.
 - **`v1.1.0` (2026-11-28 · `DOI: 10.5281/zenodo.24617406`):** Write-ahead JSONL logging, SHA-256 hash chaining, unique UUID `tx_id`, `actor_verified: false`, heuristic disclaimer.
 - **`v1.0.0` (2026-11-28 · `DOI: 10.5281/zenodo.24615254`):** Initial public release.
 
