@@ -9,7 +9,14 @@ authors:
     affiliation: "ESTC (ESEC Group)"
 repository-code: "https://github.com/phamducphuongnam/gxp-alcoa-data-quality-kit"
 url: "https://nampham.net/research"
-doi: "10.5281/zenodo.24615254"
+doi: "10.5281/zenodo.24617406"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24615253"
+    description: "Zenodo Concept DOI (always resolves to latest release)"
+  - type: doi
+    value: "10.5281/zenodo.24617406"
+    description: "Zenodo Version DOI for v1.1.0"
 license: MIT
 version: "1.1.0"
 date-released: "2026-11-28"
