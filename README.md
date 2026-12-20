@@ -1,6 +1,6 @@
 # GxP ALCOA+ 6-Dimension Data Quality Kit
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24615254.svg)](https://doi.org/10.5281/zenodo.24615254)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24615253.svg)](https://doi.org/10.5281/zenodo.24615253)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > **Scope & Compliance Boundary:** An open-source **reference implementation** for GxP computerized system inventory data quality assessment, with SHA-256 pre-write backups and write-ahead, hash-chained structured change logging. **Not a validated GxP production system.** See [Technical Limitations](#technical-limitations--compliance-boundary) below.
@@ -58,7 +58,7 @@ print(verify_audit_trail(Path("./audit-trails")))
 
 ## Changelog
 
-- **`v1.1.0` (2026-11-28):** Hardened audit logging with Write-Ahead Log ordering (`tx_begin` → atomic write → `tx_commit`), SHA-256 hash chaining, unique UUID `tx_id` + exclusive creation (`"x"`/`exist_ok=False`) + file lock, explicit `actor_verified: false` flag, scoring heuristic disclaimer, and crash/tamper/concurrency tests.
+- **`v1.1.0` (2026-11-28 · `DOI: 10.5281/zenodo.24617406`):** Hardened audit logging with Write-Ahead Log ordering (`tx_begin` → atomic write → `tx_commit`), SHA-256 hash chaining, unique UUID `tx_id` + exclusive creation (`"x"`/`exist_ok=False`) + file lock, explicit `actor_verified: false` flag, scoring heuristic disclaimer, and crash/tamper/concurrency tests.
 - **`v1.0.0` (2026-11-28):** Initial public release (`DOI: 10.5281/zenodo.24615254`).
 
 ## Author & Related Technical Notes
