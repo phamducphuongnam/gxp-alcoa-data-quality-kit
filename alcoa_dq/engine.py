@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -39,7 +41,7 @@ LEDGER_SCHEMA_VERSION = 2
 
 ISO_DATE_PREFIX_RE = re.compile(
     r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})"
-    r"(?:T(?P<H>\d{2}):(?P<M>\d{2}):(?P<S>\d{2})(?:\.\d+)?(?P<tz>Z|[+-]\d{2}:\d{2}))?$"
+    r"(?:T(?P<H>\d{2}):(?P<M>\d{2}):(?P<S>\d{2})(?:\.(?P<frac>[0-9]+))?(?P<tz>Z|[+-][0-9]{2}:[0-5][0-9]))?$"
 )
 SAFE_TX_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -107,6 +109,20 @@ def utc_now_iso(*, microseconds: bool = False) -> str:
     return datetime.now(timezone.utc).isoformat(timespec=spec).replace("+00:00", "Z")
 
 
+def _utc_timestamp(raw: str) -> datetime:
+    match = ISO_DATE_PREFIX_RE.fullmatch(raw)
+    if not match or not match["tz"]:
+        raise ValueError(f"expected timezone-aware ISO timestamp: {raw!r}")
+    # Python 3.10 accepts only three or six fractional digits.
+    if match["frac"]:
+        digits = match["frac"][:6].ljust(6, "0")
+        raw = raw[:match.start("frac")] + digits + match["tz"]
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"timestamp outside UTC range: {raw!r}") from exc
+
+
 def _parse_as_of(as_of: datetime | str | None) -> datetime:
     if as_of is None:
         return datetime.now(timezone.utc).replace(microsecond=0)
@@ -124,17 +140,7 @@ def _parse_as_of(as_of: datetime | str | None) -> datetime:
             except ValueError as exc:
                 raise ValueError(f"invalid calendar date for as_of: {raw!r}") from exc
             return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=timezone.utc)
-        m = ISO_DATE_PREFIX_RE.match(raw)
-        if not m or not m.group("tz"):
-            raise ValueError(f"as_of must be ISO-8601 date or timezone-aware timestamp: {raw!r}")
-        iso_norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-        try:
-            dt = datetime.fromisoformat(iso_norm)
-        except ValueError as exc:
-            raise ValueError(f"invalid calendar timestamp for as_of: {raw!r}") from exc
-        if dt.tzinfo is None:
-            raise ValueError(f"as_of timestamp must include timezone: {raw!r}")
-        return dt.astimezone(timezone.utc).replace(microsecond=0)
+        return _utc_timestamp(raw).replace(microsecond=0)
     raise ValueError(f"unsupported as_of type: {type(as_of).__name__}")
 
 
@@ -159,14 +165,10 @@ def _parse_calendar_review_date(raw_val: Any) -> tuple[date | None, str | None]:
             return date.fromisoformat(raw), None
         except ValueError:
             return None, "invalid"
-    if not m.group("tz"):
-        return None, "invalid"
-    iso_norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
-        dt = datetime.fromisoformat(iso_norm)
+        return _utc_timestamp(raw).date(), None
     except ValueError:
         return None, "invalid"
-    return dt.astimezone(timezone.utc).date(), None
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -186,7 +188,24 @@ def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
 
 
-def _load_json_strict(path: Path) -> dict[str, Any]:
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
+
+
+def _lossless_float(token: str) -> float:
+    value = _finite_float(token)
+    try:
+        if Decimal(token) == Decimal(str(value)):
+            return value
+    except InvalidOperation:
+        pass
+    raise ValueError(f"JSON number would lose precision on rewrite: {token!r}")
+
+
+def _load_json_strict(path: Path, *, lossless: bool = False) -> dict[str, Any]:
     if path.is_symlink():
         raise ValueError(f"symlink path is not allowed: {path}")
     if not path.is_file():
@@ -194,6 +213,7 @@ def _load_json_strict(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     obj = json.loads(
         text,
+        parse_float=_lossless_float if lossless else _finite_float,
         object_pairs_hook=_reject_duplicate_keys,
         parse_constant=_reject_nonfinite,
     )
@@ -205,6 +225,7 @@ def _load_json_strict(path: Path) -> dict[str, Any]:
 def _parse_json_line_strict(line: str) -> dict[str, Any]:
     obj = json.loads(
         line,
+        parse_float=_lossless_float,
         object_pairs_hook=_reject_duplicate_keys,
         parse_constant=_reject_nonfinite,
     )
@@ -232,14 +253,11 @@ def _chain_entry(payload: dict[str, Any], prev_hash: str, seq: int) -> dict[str,
 
 
 def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(str(directory), os.O_RDONLY)
     try:
-        dir_fd = os.open(str(directory), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 @contextlib.contextmanager
@@ -249,6 +267,8 @@ def _exclusive_file_lock(lock_path: Path, *, allow_unlocked: bool = False) -> It
             "Advisory file locking (fcntl) is unavailable on this platform; apply mode refused."
         )
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise ValueError(f"symlink lock rejected: {lock_path}")
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
         if fcntl is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -312,14 +332,18 @@ def _select_latest_committed_tip(tips: list[tuple[str, str, str, str | None, str
     return best
 
 
+def _inventory_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Write JSON atomically via temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    content = _inventory_bytes(payload)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
@@ -339,7 +363,7 @@ def _verify_backup_dir(
     expected_pre_sha: str | None,
 ) -> list[str]:
     errors: list[str] = []
-    if not SAFE_TX_ID_RE.match(tx_id):
+    if not SAFE_TX_ID_RE.fullmatch(tx_id):
         return [f"unsafe tx_id format: {tx_id!r}"]
     safe_name = Path(expected_file).name
     if safe_name != expected_file or not safe_name or safe_name in (".", ".."):
@@ -358,15 +382,16 @@ def _verify_backup_dir(
         errors.append(f"missing .sha256 checksum file for tx_id={tx_id}")
         return errors
 
+    # macOS Finder drops .DS_Store into any folder it opens; it is not evidence.
+    if any(child not in (bfile, sfile) and child.name != ".DS_Store" for child in bdir.iterdir()):
+        errors.append(f"unexpected backup entry for tx_id={tx_id}")
     actual_sha = _sha256_file(bfile)
-    non_empty_lines = [ln.strip() for ln in sfile.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if len(non_empty_lines) != 1:
-        errors.append(f"malformed .sha256 file (expected 1 line) for tx_id={tx_id}")
-        return errors
-    parts = non_empty_lines[0].split(None, 1)
-    recorded_sha = parts[0] if parts else ""
-    recorded_name = parts[1].strip() if len(parts) == 2 else ""
-    if not SHA256_HEX_RE.match(recorded_sha) or recorded_name != safe_name:
+    checksum = sfile.read_text(encoding="utf-8").removesuffix("\n")
+    recorded_sha, separator, recorded_name = checksum.partition("  ")
+    if (
+        "\n" in checksum or not separator
+        or not SHA256_HEX_RE.fullmatch(recorded_sha) or recorded_name != safe_name
+    ):
         errors.append(f"malformed .sha256 digest or filename mismatch for tx_id={tx_id}")
         return errors
     if recorded_sha != actual_sha:
@@ -374,6 +399,26 @@ def _verify_backup_dir(
     if expected_pre_sha and actual_sha != expected_pre_sha:
         errors.append(f"backup SHA-256 does not match tx_begin.pre_sha256 for tx_id={tx_id}")
     return errors
+
+
+def _check_replay(backup: Path, begin: dict, mutations: list[dict], post_sha: str) -> None:
+    """Check the recorded plan and output against the exact pre-write data."""
+    data = _load_json_strict(backup, lossless=True)
+    plan = _plan_mechanical_changes(data, backup.name, begin["actor"], begin["ts"], begin["tx_id"])
+    if len(plan) != len(mutations):
+        raise ValueError("mutation count disagrees with backup")
+    for expected, actual in zip(plan, mutations):
+        fields = asdict(expected)
+        # JSON equality must distinguish true, 1 and 1.0.
+        recorded = {key: actual[key] for key in fields if key in actual}
+        # Trails written before this fix logged "?" for falsy identifiers such as 0.
+        if recorded.get("record_id") == "?" and expected.record_index is not None:
+            if not data["systems"][expected.record_index].get("system_id"):
+                fields["record_id"] = "?"
+        if _canonical_json(fields) != _canonical_json(recorded):
+            raise ValueError("mutation disagrees with backup")
+    if hashlib.sha256(_inventory_bytes(data)).hexdigest() != post_sha:
+        raise ValueError("post_sha256 disagrees with replayed changes")
 
 
 def verify_audit_trail(
@@ -388,7 +433,7 @@ def verify_audit_trail(
     Local hash-chain verification proves internal consistency inside the audit directory
     only; it does NOT replace external WORM storage or cryptographic signing.
     """
-    if _acquire_shared_lock and audit_root.is_dir() and not audit_root.is_symlink():
+    if _acquire_shared_lock and not audit_root.is_symlink() and audit_root.is_dir():
         with _shared_read_lock_if_exists(audit_root):
             return verify_audit_trail(
                 audit_root,
@@ -418,6 +463,10 @@ def verify_audit_trail(
     if audit_root.is_symlink():
         base_result["evidence_status"] = "BLOCK"
         base_result["errors"].append("audit_root must not be a symlink")
+        return base_result
+    if (audit_root / ".alcoa-clean.lock").is_symlink():
+        base_result["evidence_status"] = "BLOCK"
+        base_result["errors"].append("symlink audit lock rejected")
         return base_result
     if not audit_root.exists():
         return base_result
@@ -453,7 +502,7 @@ def verify_audit_trail(
             errors.append(f"symlink trail file rejected: {trail.name}")
             continue
 
-        raw_lines = [ln for ln in trail.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        raw_lines = [ln for ln in trail.read_text(encoding="utf-8").split("\n") if ln.strip()]
         if not raw_lines:
             empty_trails += 1
             broken_chains += 1
@@ -469,17 +518,38 @@ def verify_audit_trail(
         tx_file_cur: str | None = None
         tx_pre_sha: str | None = None
         tx_planned: int | None = None
-        tx_mutations = 0
+        begin = {}
+        mutations = []
+        v11_format: bool | None = None  # v1.1.0 trails carry neither seq nor schema_version
         commit_ts = ""
         commit_post_sha = ""
 
         for line_no, line in enumerate(raw_lines, start=1):
             try:
                 obj = _parse_json_line_strict(line)
+                if strict_chain or "entry_hash" in obj:
+                    unversioned = "seq" not in obj and "schema_version" not in obj
+                    if v11_format is None:
+                        v11_format = unversioned
+                    if unversioned != v11_format:
+                        raise ValueError("mixed ledger formats")
+                    if not v11_format:
+                        if "seq" not in obj:
+                            raise ValueError("missing seq")
+                        version = obj.get("schema_version")
+                        if not _is_strict_int(version) or version != LEDGER_SCHEMA_VERSION:
+                            raise ValueError("unsupported schema_version")
+                    if obj.get("actor_verified") is not False or not isinstance(obj.get("actor"), str):
+                        raise ValueError("invalid actor metadata")
+                    if not isinstance(obj.get("ts"), str):
+                        raise ValueError("missing timestamp")
+                    stamp = _utc_timestamp(obj["ts"])
+                    if obj.get("event") == "tx_commit":
+                        commit_ts = stamp.isoformat(timespec="microseconds")
             except (json.JSONDecodeError, ValueError) as exc:
                 invalid += 1
                 file_broken = True
-                errors.append(f"{trail.name}:{line_no}: invalid JSON ({exc})")
+                errors.append(f"{trail.name}:{line_no}: invalid JSON record ({exc})")
                 continue
 
             has_hash_fields = ("entry_hash" in obj) or ("prev_hash" in obj)
@@ -496,7 +566,13 @@ def verify_audit_trail(
                 expected_prev = obj.get("prev_hash")
                 claimed_hash = obj.get("entry_hash")
                 check_copy = {k: v for k, v in obj.items() if k != "entry_hash"}
-                recomputed = hashlib.sha256(_canonical_json(check_copy).encode("utf-8")).hexdigest()
+                try:
+                    recomputed = hashlib.sha256(_canonical_json(check_copy).encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:
+                    invalid += 1
+                    file_broken = True
+                    errors.append(f"{trail.name}:{line_no}: invalid Unicode")
+                    continue
                 if expected_prev != prev_hash or claimed_hash != recomputed:
                     invalid += 1
                     file_broken = True
@@ -522,7 +598,7 @@ def verify_audit_trail(
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: unexpected tx_begin in state {tx_state}")
                     continue
-                if not isinstance(rec_tx, str) or not SAFE_TX_ID_RE.match(rec_tx):
+                if not isinstance(rec_tx, str) or not SAFE_TX_ID_RE.fullmatch(rec_tx):
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: invalid tx_id {rec_tx!r}")
@@ -538,15 +614,21 @@ def verify_audit_trail(
                     errors.append(f"{trail.name}:{line_no}: missing file in tx_begin")
                     continue
                 raw_pre_sha = obj.get("pre_sha256")
-                if strict_chain and (not isinstance(raw_pre_sha, str) or not SHA256_HEX_RE.match(raw_pre_sha)):
+                if (strict_chain or has_hash_fields) and (not isinstance(raw_pre_sha, str) or not SHA256_HEX_RE.fullmatch(raw_pre_sha)):
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: missing or invalid pre_sha256 in tx_begin")
                     continue
+                if has_hash_fields and not _is_strict_int(obj.get("planned_changes")):
+                    invalid += 1
+                    file_broken = True
+                    errors.append(f"{trail.name}:{line_no}: invalid planned_changes")
+                    continue
+                begin = obj
                 seen_tx_ids.add(rec_tx)
                 tx_id_cur = rec_tx
                 tx_file_cur = rec_file
-                tx_pre_sha = raw_pre_sha if isinstance(raw_pre_sha, str) and SHA256_HEX_RE.match(raw_pre_sha) else None
+                tx_pre_sha = raw_pre_sha if isinstance(raw_pre_sha, str) and SHA256_HEX_RE.fullmatch(raw_pre_sha) else None
                 tx_planned = obj.get("planned_changes") if _is_strict_int(obj.get("planned_changes")) else None
                 tx_state = "open"
                 valid += 1
@@ -566,7 +648,7 @@ def verify_audit_trail(
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: mutation tx_id/file mismatch")
                     continue
-                tx_mutations += 1
+                mutations.append(obj)
                 valid += 1
             elif ev == "tx_commit":
                 if tx_state != "open":
@@ -579,29 +661,35 @@ def verify_audit_trail(
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: tx_commit tx_id/file mismatch")
                     continue
+                if has_hash_fields and obj.get("actor") != begin.get("actor"):
+                    invalid += 1
+                    file_broken = True
+                    errors.append(f"{trail.name}:{line_no}: commit actor mismatch")
+                    continue
                 if (strict_chain or tx_pre_sha is not None) and obj.get("pre_sha256") != tx_pre_sha:
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: tx_commit pre_sha256 mismatch")
                     continue
                 committed_count = obj.get("committed_changes")
-                if not _is_strict_int(committed_count) or committed_count != tx_mutations:
+                if not _is_strict_int(committed_count) or committed_count != len(mutations):
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: committed_changes != mutation count")
                     continue
-                if tx_planned is not None and tx_planned != tx_mutations:
+                if tx_planned is not None and tx_planned != len(mutations):
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: planned_changes != committed mutation count")
                     continue
                 post_val = obj.get("post_sha256")
-                if not isinstance(post_val, str) or not SHA256_HEX_RE.match(post_val):
+                if not isinstance(post_val, str) or not SHA256_HEX_RE.fullmatch(post_val):
                     invalid += 1
                     file_broken = True
                     errors.append(f"{trail.name}:{line_no}: missing/invalid post_sha256 in tx_commit")
                     continue
-                commit_ts = str(obj.get("ts") or "")
+                if not has_hash_fields:
+                    commit_ts = str(obj.get("ts") or "")
                 commit_post_sha = post_val
                 tx_state = "committed"
                 valid += 1
@@ -618,7 +706,20 @@ def verify_audit_trail(
             errors.append(f"{trail.name}: trail file lacks tx_begin")
 
         if tx_id_cur and tx_file_cur:
+            if "entry_hash" in begin and trail.name != f"alcoa-clean-{tx_id_cur}.jsonl":
+                invalid += 1
+                file_broken = True
+                errors.append(f"{trail.name}: transaction id does not match trail filename")
             b_errs = _verify_backup_dir(audit_root, tx_id_cur, tx_file_cur, tx_pre_sha)
+            # v1.1.0 used different cleaning rules, so its trails cannot be replayed here.
+            if not b_errs and not file_broken and tx_state == "committed" and "entry_hash" in begin and not v11_format:
+                backup = audit_root / f"alcoa-clean-{tx_id_cur}" / tx_file_cur
+                try:
+                    _check_replay(backup, begin, mutations, commit_post_sha)
+                except ValueError as exc:
+                    file_broken = True
+                    invalid += 1
+                    errors.append(f"{trail.name}: {exc}")
             if b_errs:
                 backup_errors += len(b_errs)
                 errors.extend(b_errs)
@@ -716,6 +817,13 @@ def _not_scorable_report(as_of_iso: str, reason: str, evidence_status: str = "NO
     )
 
 
+def _record_id(record: dict[str, Any]) -> str:
+    value = record.get("system_id")
+    if value is None:
+        return "?"
+    return str(value).strip() or "?"
+
+
 def audit_inventory(
     inventory_path: Path,
     *,
@@ -733,18 +841,28 @@ def audit_inventory(
     as_of_date = as_of_dt.date()
 
     data = _load_json_strict(inventory_path)
+    trails = None
+    evidence_status = "NOT_ASSESSED"
+    if audit_root is not None:
+        trails = verify_audit_trail(
+            audit_root, strict_chain=strict_chain, _acquire_shared_lock=_acquire_shared_lock,
+        )
+        evidence_status = trails["evidence_status"]
+        if evidence_status == "NO_EVIDENCE":
+            evidence_status = "NO_CLEAN_HISTORY"
+
     meta = data.get("meta")
     if meta is None:
         meta = {}
     if not isinstance(meta, dict):
-        return _not_scorable_report(as_of_iso, "meta must be a JSON object")
+        return _not_scorable_report(as_of_iso, "meta must be a JSON object", evidence_status)
 
     raw_systems = data.get("systems")
     if not isinstance(raw_systems, list) or len(raw_systems) == 0:
-        return _not_scorable_report(as_of_iso, "systems must be a non-empty JSON array")
+        return _not_scorable_report(as_of_iso, "systems must be a non-empty JSON array", evidence_status)
     for idx, rec in enumerate(raw_systems):
         if not isinstance(rec, dict):
-            return _not_scorable_report(as_of_iso, f"systems[{idx}] must be a JSON object")
+            return _not_scorable_report(as_of_iso, f"systems[{idx}] must be a JSON object", evidence_status)
 
     records: list[dict[str, Any]] = raw_systems
     total = len(records)
@@ -755,7 +873,10 @@ def audit_inventory(
     raw_meta_total = meta.get("total_systems")
     meta_total_mismatch = (not _is_strict_int(raw_meta_total)) or (raw_meta_total != total)
     missing_req = sum(
-        1 for r in records if any(r.get(k) in (None, "") or (isinstance(r.get(k), str) and not r[k].strip()) for k in REQUIRED_RECORD_FIELDS)
+        1 for r in records if any(
+            r.get(k) in (None, [], {}) or (isinstance(r[k], str) and not r[k].strip())
+            for k in REQUIRED_RECORD_FIELDS
+        )
     )
     s_ref = 100.0
     if meta_total_mismatch:
@@ -829,7 +950,7 @@ def audit_inventory(
 
     # 3. Ownership & Entity Parity (normalized gxp_impact so ' Direct ' cannot evade check)
     direct_missing_owner = [
-        f"{str(r.get('system_id') or '?').strip()} (systems[{idx}])"
+        f"{_record_id(r)} (systems[{idx}])"
         for idx, r in enumerate(records)
         if isinstance(r.get("gxp_impact"), str)
         and r["gxp_impact"].strip().lower() == "direct"
@@ -850,12 +971,16 @@ def audit_inventory(
     s_entity = max(0.0, s_entity)
 
     # 4. Uniqueness & Single SSoT
-    id_counts = Counter(
-        r["system_id"].strip()
-        for r in records
-        if isinstance(r.get("system_id"), str) and r["system_id"].strip()
-    )
-    dup_ids = sorted(k for k, c in id_counts.items() if c > 1)
+    id_counts = Counter()
+    for record in records:
+        value = record.get("system_id")
+        if isinstance(value, str):
+            value = value.strip()
+        if value is not None and value != "":
+            # Keep numeric identifiers distinct from strings with the same spelling.
+            key = (str, value) if isinstance(value, str) else (type(value), json.dumps(value, sort_keys=True))
+            id_counts[key] += 1
+    dup_ids = sorted(key[1] for key, count in id_counts.items() if count > 1)
     s_uniq = max(0.0, 100.0 - len(dup_ids) * 25.0)
     if dup_ids:
         msg = f"duplicate system_id: {', '.join(dup_ids)}"
@@ -878,19 +1003,11 @@ def audit_inventory(
         fails.append(f"records exceeding {stale_days}-day periodic review window: {stale_count}")
 
     # Independent Evidence Status (does not penalize clean inventories with no clean history)
-    if audit_root is None:
-        evidence_status = "NOT_ASSESSED"
-    else:
-        trails = verify_audit_trail(
-            audit_root,
-            strict_chain=strict_chain,
-            _acquire_shared_lock=_acquire_shared_lock,
-        )
-        if trails["evidence_status"] == "NO_EVIDENCE":
-            evidence_status = "NO_CLEAN_HISTORY"
-        else:
-            evidence_status = trails["evidence_status"]
+    if trails is not None:
         if evidence_status in ("BLOCK", "HOLD"):
+            if not trails["trail_files"] and not trails["backup_dirs"]:
+                fails.extend(trails["errors"])
+                blockers.extend(trails["errors"])
             if trails["invalid_records"] > 0:
                 msg = f"corrupted audit trail records: {trails['invalid_records']}"
                 fails.append(msg)
@@ -1014,7 +1131,7 @@ def _plan_mechanical_changes(
         meta["total_systems"] = len(records)
 
     for idx, rec in enumerate(records):
-        sid = str(rec.get("system_id") or "?").strip() or "?"
+        sid = _record_id(rec)
         tag = rec.get("asset_number")
         if isinstance(tag, str):
             stripped = tag.strip()
@@ -1066,14 +1183,14 @@ def clean_inventory(
     def _run_unlocked() -> dict[str, Any]:
         if apply and audit_root.exists():
             pre_ver = verify_audit_trail(audit_root, strict_chain=True, _acquire_shared_lock=False)
-            if pre_ver["uncommitted_txs"] > 0 or pre_ver["broken_chains"] > 0 or pre_ver["backup_errors"] > 0:
+            if pre_ver["evidence_status"] in ("BLOCK", "HOLD"):
                 raise RecoveryRequiredError(
                     f"RECOVERY_REQUIRED: audit_root has unresolved integrity errors ({pre_ver['evidence_status']}); apply blocked."
                 )
 
         before = audit_inventory(
             inventory_path,
-            audit_root=audit_root if audit_root.exists() else None,
+            audit_root=audit_root,
             stale_days=stale_days,
             as_of=as_of_dt,
             _acquire_shared_lock=not apply,
@@ -1081,7 +1198,8 @@ def clean_inventory(
         if before.status == "not_scorable":
             raise ValueError(f"inventory is not scorable: {'; '.join(before.fails)}")
 
-        data = _load_json_strict(inventory_path)
+        source_sha = _sha256_file(inventory_path) if apply else None
+        data = _load_json_strict(inventory_path, lossless=apply)
         now_iso = utc_now_iso(microseconds=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         tx_id = f"{ts}-{uuid.uuid4().hex[:8]}"
@@ -1094,15 +1212,26 @@ def clean_inventory(
         write_status = "dry_run"
 
         if apply and changes:
+            expected_post = hashlib.sha256(_inventory_bytes(data)).hexdigest()
+            if any(c in inventory_path.name for c in "\r\n") or not inventory_path.name.strip():
+                raise ValueError("unrepresentable backup filename")
+            actor_label.encode("utf-8")
             audit_root.mkdir(parents=True, exist_ok=True)
             # 1. Pre-write backup with exclusive directory creation
             backup_dir = audit_root / f"alcoa-clean-{tx_id}"
             backup_dir.mkdir(parents=True, exist_ok=False)
             backup_file = backup_dir / inventory_path.name
             shutil.copy2(inventory_path, backup_file)
+            with backup_file.open("rb") as fh:
+                os.fsync(fh.fileno())
             pre_sha = _sha256_file(backup_file)
+            if pre_sha != source_sha:
+                raise RecoveryRequiredError("inventory changed before backup")
             sha_file = backup_dir / f"{inventory_path.name}.sha256"
-            sha_file.write_text(f"{pre_sha}  {inventory_path.name}\n", encoding="utf-8")
+            with sha_file.open("x", encoding="utf-8") as fh:
+                fh.write(f"{pre_sha}  {inventory_path.name}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             _fsync_dir(backup_dir)
 
             # 2. Write-Ahead Audit Log BEFORE modifying target inventory
@@ -1142,6 +1271,8 @@ def clean_inventory(
                 raise RecoveryRequiredError("inventory file changed concurrently before atomic replace")
             atomic_write_json(inventory_path, data)
             post_sha = _sha256_file(inventory_path)
+            if post_sha != expected_post:
+                raise RecoveryRequiredError("inventory changed after atomic replace")
 
             # 4. Append commit marker with post-write SHA-256
             commit_rec = _chain_entry(
@@ -1169,7 +1300,7 @@ def clean_inventory(
 
         after = audit_inventory(
             inventory_path,
-            audit_root=audit_root if audit_root.exists() else None,
+            audit_root=audit_root,
             stale_days=stale_days,
             as_of=as_of_dt,
             _acquire_shared_lock=not apply,
@@ -1195,6 +1326,8 @@ def clean_inventory(
         }
 
     if apply:
+        if audit_root.is_symlink() or inventory_path.is_symlink():
+            raise ValueError("symlink inventory or audit_root rejected")
         with _inventory_and_audit_locks(inventory_path, audit_root, allow_unlocked=allow_unlocked_apply):
             return _run_unlocked()
     return _run_unlocked()

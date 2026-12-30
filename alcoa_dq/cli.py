@@ -92,6 +92,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.audit_root.exists():
                 sys.stderr.write(f"error: audit_root does not exist: {args.audit_root}\n")
                 return 2
+            if args.inventory is not None and not args.inventory.exists():
+                raise FileNotFoundError(f"inventory does not exist: {args.inventory}")
             res = verify_audit_trail(
                 args.audit_root,
                 strict_chain=not args.allow_legacy,
